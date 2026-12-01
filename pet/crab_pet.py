@@ -7,7 +7,7 @@
 #   top it hangs for a moment, then drops; anywhere else it falls to the bottom.
 # - Double-click it to change its outfit. It also changes outfit by itself every few minutes.
 # - Right-click it for a menu: outfit, size, sleep, quit.
-# - It gets tired when your plan usage is high,
+# - It gets tired (or frantic, see Options) when your plan usage is high,
 #   shakes when a turn fails, holds a prop for the tool Claude uses, and jumps when Claude needs you.
 # - Remembers outfit, size and resting spot in settings.json (this folder).
 # - Stop it: run /pet again in Claude, or create a file named "quit" here.
@@ -107,6 +107,24 @@ SPEEDS = ((0.2, 'Very slow'), (0.33, 'Slow'), (0.5, 'Relaxed'), (1.0, 'Normal'),
 POINTER_PLAY = PREFS.get('pointer_play', True) is not False  # now and then it follows the pointer, or runs from it
 POINTER_FLEE = MAC and PREFS.get('pointer_flee', False) is True  # off by default; scuttles away when the pointer comes close (hold Option to grab it, so macOS only)
 TYPE_DODGE = MAC and PREFS.get('typing_dodge', False) is True  # off by default (needs Accessibility); gets off the text box you are typing in, or fades out if it cannot
+def _usage_mood():
+    v = PREFS.get('usage_mood', 'tired')
+    if v is True:
+        return 'tired'
+    if v is False:
+        return 'off'
+    return v if v in ('tired', 'frantic', 'off') else 'tired'
+
+
+# how plan usage shows: 'tired' (default: slows and sweats above 80%, collapses with X eyes and stops at 100%),
+# 'frantic' (sweats and speeds up from 60%, never goes to bed, X eyes at 100% but keeps scrambling, worse the higher it goes),
+# or 'off'. Team plans can run past 100%, so frantic keeps climbing until 150%.
+USAGE_MOOD = _usage_mood()
+
+
+def panic_for(u):
+    """0 below 60% plan usage, 1 at 100%, up to 2 at 150%: how frantic a 'frantic' crab gets."""
+    return max(0.0, min(2.0, (u - 60) / 40.0 if u <= 100 else 1.0 + (u - 100) / 50.0))
 
 
 def _party_s():
@@ -861,6 +879,7 @@ class Crab:
         self.shake_until, self.ox, self.oy = 0.0, 0, 0
         self.mood, self.tool, self.needs = 'ok', '', False
         self.tool_t0, self.tool_seen = 0.0, 0  # when the prop in hand went up, and the newest tool start already shown
+        self.panic, self.frantic = 0.0, False  # 'frantic' usage mood: 0 calm .. 2 beside itself
         self.exhausted = False  # usage at 90% or more: an idle crab goes to bed at once instead of wandering
         if main:  # the sleeping spot: the remembered one (or the corner of the main screen), shifted along the floor per chat
             hx0, m0, remembered = None, None, False
@@ -1407,6 +1426,10 @@ class Crab:
         if MAC:  # window climbing is macOS only for now
             xm.add_command(label=('✓ ' if WIN_EDGES else '    ') + 'Climb app windows', command=lambda: APP['pref']('window_edges', not WIN_EDGES))
         xm.add_command(label=('✓ ' if POINTER_PLAY else '    ') + 'Play with the pointer', command=lambda: APP['pref']('pointer_play', not POINTER_PLAY))
+        um = tk.Menu(xm, tearoff=0)
+        for v, lab in (('frantic', 'Get frantic'), ('tired', 'Get tired, then collapse'), ('off', 'Ignore it')):
+            um.add_command(label=('✓ ' if USAGE_MOOD == v else '    ') + lab, command=lambda v=v: APP['pref']('usage_mood', v))
+        xm.add_cascade(label='When plan usage is high', menu=um)
         if MAC:
             xm.add_command(label=('✓ ' if POINTER_FLEE else '    ') + 'Run from the pointer (hold ⌥ to grab)', command=lambda: APP['pref']('pointer_flee', not POINTER_FLEE))
             xm.add_command(label=('✓ ' if TYPE_DODGE else '    ') + 'Get out of the way when I type', command=lambda: APP['pref']('typing_dodge', not TYPE_DODGE))
@@ -1552,8 +1575,11 @@ class Crab:
         active = False
         main = self.main
         mood = self.mood if main else 'ok'
-        still = main and (self.sleeping or mood == 'dead')       # stays where it is
-        calling = main and self.needs and mood != 'dead'         # Claude waits for the user
+        frantic = main and self.frantic
+        panic = self.panic if frantic else 0.0
+        downed = mood == 'dead' and not frantic                  # collapsed (a frantic crab keeps scrambling instead)
+        still = main and (self.sleeping or downed)               # stays where it is
+        calling = main and self.needs and not downed             # Claude waits for the user
         if main and self.fx_t0 is None and self.mode not in ('drag', 'fall', 'ceil') and now >= self.next_outfit and not PREFS.get('outfit_keep'):
             self.start_fx(now)
         if self.fx_t0 is not None:
@@ -1577,7 +1603,7 @@ class Crab:
 
         # a crab left on a secondary screen walks over to the main screen after MIGRATE_AFTER seconds
         # (every crab: main or helper; from a wall too; a sleeping one wakes up for the walk)
-        on_second = self.mon is not None and not self.mon.primary and mood != 'dead'
+        on_second = self.mon is not None and not self.mon.primary and not downed
         if on_second and self.mode != 'drag':
             if getattr(self, 'mig_at', None) is None:
                 self.mig_at = now + random.uniform(*MIGRATE_AFTER)
@@ -1679,7 +1705,7 @@ class Crab:
             elif self.wclimb is not None:  # halfway up a window: finish the climb
                 if self.mode != 'walk':
                     self.pick_target()
-            elif idle_main and (self.surf == 'floor' or self.wall_until is not None) and not self.exhausted and now - self.idle_since < WANDER_IDLE_S:
+            elif idle_main and (self.surf == 'floor' or self.wall_until is not None) and not self.exhausted and (frantic or now - self.idle_since < WANDER_IDLE_S):
                 # just went quiet: wander around like when working, before going to bed
                 roaming = True
                 if self.mode == 'rest':
@@ -1706,9 +1732,9 @@ class Crab:
                 if self.mode == 'pause' and now >= self.pause_until:
                     self.pick_target()
             if (roaming and main and POINTER_PLAY and self.surf == 'floor' and self.mode in ('walk', 'pause')
-                    and not self.plat_leave and not isinstance(self.climb, tuple) and mood != 'dead'):
+                    and not self.plat_leave and not isinstance(self.climb, tuple) and not downed):
                 self.pointer_play(now)
-            self.dodge(now, roaming and mood != 'dead' and not self.plat_leave)
+            self.dodge(now, roaming and not downed and not self.plat_leave)
             if self.mode == 'walk':
                 dx, dy = self.tx - self.x, self.ty - self.y
                 dist = (dx * dx + dy * dy) ** 0.5
@@ -1717,7 +1743,7 @@ class Crab:
                     pace = max(self.speed, self.base_speed) * 1.7
                 elif now < self.dash_until:
                     pace = max(self.speed, self.base_speed) * self.dash_k
-                step = pace * dt * (0.55 if mood == 'tired' else 1.0)
+                step = pace * dt * (0.55 if (mood == 'tired' and not frantic) else 1.0 + 3.0 * panic)  # frantic: 2.5x at 80%, 4x at 100%, 7x at 150%
                 if dist <= step or dist < 1:
                     self.x, self.y = self.tx, self.ty
                     rival, self.racing = self.racing, None
@@ -1737,13 +1763,13 @@ class Crab:
                         else:
                             self.attach(side)
                             self.wall_until = now + random.uniform(8, 20)
-                    elif idle_main:
+                    elif idle_main and not frantic:
                         self.mode = 'rest'
                     else:
-                        self.mode, self.pause_until = 'pause', now + random.uniform(0.6, 3.0) / SPEED
+                        self.mode, self.pause_until = 'pause', now + random.uniform(0.6, 3.0) / SPEED / (1.0 + 4.0 * panic)
                 else:
-                    if (self.surf == 'floor' and self.plat is None and mood == 'ok' and dist > 180 * self.scale / 3 and abs(self.y - self.floor_y()) < 3
-                            and random.random() < dt / 7.0 * SPEED):
+                    if (self.surf == 'floor' and self.plat is None and mood == 'ok' and not frantic and dist > 180 * self.scale / 3 and abs(self.y - self.floor_y()) < 3
+                            and random.random() < dt / 7.0 * SPEED):  # a frantic crab doesn't hop
                         self.start_jump(1 if dx > 0 else -1)  # now and then it hops
                     nx, ny = self.x + dx / dist * step, self.y + dy / dist * step
                     if self.surf == 'floor' and not in_any(self.mons, nx + self.w / 2, ny + self.h / 2):
@@ -1766,7 +1792,7 @@ class Crab:
             self.prev_mode = self.mode
         self.resting = self.mode == 'rest'
 
-        at_rest = main and self.resting and not calling and mood != 'dead' and self.fx_t0 is None
+        at_rest = main and self.resting and not calling and not downed and self.fx_t0 is None
         self.asleep = at_rest and (self.sleeping or now - self.rest_since > AWAKE_FOR)
         self.deep = main and self.resting and now - self.idle_since > DEEP_AFTER and not calling
         if at_rest and not self.asleep and not self.deep:  # idle tricks: blink, wave, hop, yawn
@@ -1798,7 +1824,7 @@ class Crab:
 
         if walking:
             self.phase_t += dt
-            if self.phase_t >= 0.13:
+            if self.phase_t >= 0.13 / (1.0 + 1.5 * panic):  # frantic legs scurry
                 self.phase_t, self.phase = 0.0, (self.phase + 1) % 2
         self.draw(now, walking, working, hearts, mood, calling, shaking)
         return active
@@ -1833,6 +1859,8 @@ class Crab:
             tick = -1  # fully static: no redraws at all
         elif self.resting and main and not self.asleep and mood == 'ok':
             tick = -1  # awake and sitting still: nothing moves until the next trick
+        elif main and self.frantic:
+            tick = int(now * (4 + 8 * self.panic))  # sweat pours faster the higher usage goes
         elif self.resting or working or mood == 'tired':
             tick = int(now * 3)
         else:
@@ -1869,11 +1897,12 @@ class Crab:
                 else:
                     dy = bob
                 R(x, y + dy, w, h, col)
-            eyes_shut = trick in ('blink', 'yawn') or pose == 'break' or petting or (mood == 'tired' and (fr % 9 == 0))
+            sleepy = mood == 'tired' and not (main and self.frantic)
+            eyes_shut = trick in ('blink', 'yawn') or pose == 'break' or petting or (sleepy and (fr % 9 == 0))
             if eyes_shut:
                 R(9, 12, 2, 2, CLAY)
                 R(19, 12, 2, 2, CLAY)
-            elif mood == 'tired':  # heavy droopy lids
+            elif sleepy:  # heavy droopy lids
                 R(9, 12, 2, 1, CLAY)
                 R(19, 12, 2, 1, CLAY)
             if mood == 'dead':  # collapsed: X eyes, tongue out
@@ -1898,8 +1927,9 @@ class Crab:
                 if claws_up:
                     R(3, 12, 2, 3, CLAY)
                     R(3, 8 + 2 * (1 - k), 4, 4, CLAY)
-            if mood == 'tired':  # big round blue sweat drops sliding down both cheeks
-                for dx0, dy0, off in ((4, 8, 0), (21, 8, 3)):
+            if mood == 'tired' or (main and self.frantic):  # big round blue sweat drops sliding down both cheeks
+                drops = ((4, 8, 0), (21, 8, 3)) + (((12, 4, 1), (17, 5, 4)) if main and self.panic >= 1.0 else ())
+                for dx0, dy0, off in drops:
                     ty = dy0 + ((fr // 2 + off) % 6)
                     R(dx0 + 2, ty, 1, 1, '#2f8cff')
                     R(dx0 + 1, ty + 1, 3, 1, '#2f8cff')
@@ -2214,6 +2244,8 @@ def main():
                 c.chase_until = 0.0
         elif key == 'pointer_flee':
             g['POINTER_FLEE'] = bool(v)
+        elif key == 'usage_mood':
+            g['USAGE_MOOD'] = _usage_mood()
         elif key == 'typing_dodge':
             g['TYPE_DODGE'] = bool(v)
             TYPE_CACHE['t'] = -1.0
@@ -2300,7 +2332,8 @@ def main():
             seen[name] = seen.get(name, 0) + 1
             labels[x['sid']] = name if seen[name] == 1 else '%s (%d)' % (name, seen[name])
         u = st['s']['usage']
-        mood = 'dead' if u >= 100 else ('tired' if u > 80 else 'ok')
+        mood = 'ok' if USAGE_MOOD == 'off' else 'dead' if u >= 100 else ('tired' if u > 80 else 'ok')
+        panic = panic_for(u) if USAGE_MOOD == 'frantic' and u >= 0 else 0.0
         prev_u = st.get('usage_prev', -1.0)
         if prev_u >= 30 and u >= 0 and prev_u - u >= 15:  # the 5-hour limit just reset: a happy hop
             for c in mains():
@@ -2323,7 +2356,9 @@ def main():
                     c.tool, c.tool_t0 = want, now
                 if c.tool and c.tool == want:
                     c.tool_seen = max(c.tool_seen, at)
-                c.exhausted = u >= 90
+                c.exhausted = USAGE_MOOD == 'tired' and u >= 90
+                c.panic = panic
+                c.frantic = panic > 0
                 c.busy_since = x['busy_since'] if x['busy'] else 0
                 c.info = {'tool': x['tool'], 'busy': x['busy'], 'agents': len(x['agents']), 'needs': x['needs']}
                 seen_err = st['err_seen'].get(c.sid)
@@ -2445,6 +2480,8 @@ def main():
                 delay = 33
             elif ms and len(ms) == len(live_list) and all(c.deep for c in ms) and not any_working:
                 delay = 1000
+            elif any(c.frantic for c in ms):
+                delay = 50
             elif any_working or any(c.asleep or c.mood == 'tired' for c in ms):
                 delay = 120
             else:

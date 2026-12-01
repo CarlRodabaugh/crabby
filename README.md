@@ -48,7 +48,7 @@ Then start a **new** Claude chat. The crab shows up by itself and goes away when
 - **A helper crab per subagent**, one size smaller, in its own costume.
 - **Arrives and leaves in a puff of smoke.** A new chat's crab steps out of the same puff and sparkles as an outfit change, and a closed chat's crab vanishes into one. Helper crabs do the same when a subagent starts and finishes.
 - **Reacts to Claude's work:** thinking dots while Claude works, a magnifier while reading or searching, a hammer while editing, a terminal while running commands, a globe for the web, a plug for connected (MCP) tools, a clipboard for the to-do list, a question card when Claude asks you something, hearts when a task finishes (confetti after a turn of ten minutes or more), a shake on errors, and a wave when Claude needs you.
-- **Moods:** tired as you pass 80% of your 5-hour limit, collapsed at 100%, and a happy hop when the limit resets.
+- **Moods:** tired as you pass 80% of your 5-hour limit, collapsed at 100%, and a happy hop when the limit resets. Prefer a crab that panics instead of passing out? Pick *Get frantic* under Options → *When plan usage is high*.
 - **Sleeps in the corner.** When Claude goes quiet it wanders for a minute, then walks to the bottom-right corner and falls asleep. A chat that stays idle for a minute loses its crab (the newest chat always keeps one).
 - **Several monitors.** A crab left on a second screen walks back to your main screen after five minutes.
 - **Costumes:** Plain, Chef, Pirate, Dev, Student, Manager, Teacher, Wizard, Scientist, Ninja, Musician, Gardener and Viking, plus a Santa hat in December. It changes outfit now and then, until you pick one from the menu: that one stays on, also after a restart ("Surprise me" lets it change again). Size and speed are remembered too.
@@ -67,6 +67,7 @@ Then start a **new** Claude chat. The crab shows up by itself and goes away when
 | `"party_minutes"` in the same `settings.json` | how long a turn must be for confetti (default `10`, `0` turns it off) |
 | `"pointer_play": false` in the same `settings.json` | no chasing or running from the pointer |
 | `"pointer_flee": true` / `"typing_dodge": true` (macOS, both off by default, also in Options) | always run from the pointer (hold ⌥ to grab) / move off the text box you're typing in (needs Accessibility permission) |
+| `"usage_mood": "tired"` / `"frantic"` / `"off"` (default `"tired"`, also in Options) | how plan usage shows: tired then collapsed (the original), frantic (sweats and speeds up from 60%, never goes to bed, X eyes at 100% but keeps scrambling, faster still past 100% up to 150%), or not at all |
 | `"speed"` in the same `settings.json` | how lively the crab is (default `1`; `0.5` walks half as fast, pauses twice as long, and hops, climbs and does tricks half as often; `0.1` to `3`). The right-click menu's "Change speed" sets it on the spot; to type your own number, stop the pet before editing the file, then start it again. The `CRAB_SPEED` environment variable overrides it. |
 
 ## How it works

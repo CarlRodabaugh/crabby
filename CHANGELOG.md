@@ -2,6 +2,10 @@
 
 Changes in this fork (CarlRodabaugh/crabby), newest first.
 
+## 2026-12-01
+
+- **New (off by default): a frantic usage mood.** Options → *When plan usage is high* now offers *Get frantic*, *Get tired, then collapse* (the original, still the default) and *Ignore it*, saved as `usage_mood` in `settings.json`. A frantic crab starts sweating at 60% of the 5-hour limit and speeds up as usage climbs: about 2.5x at 80%, 4x at 100% and up to 7x at 150%, with shorter pauses and faster legs. It never goes to bed while frantic, and it gets X eyes at 100% but keeps scrambling instead of stopping, since team plans can keep working past 100%. Frantic crabs don't hop.
+
 ## 2026-11-27
 
 - **New (macOS, off by default): run from the pointer.** Turn on *Run from the pointer* in Options and a roaming crab always scuttles away when the pointer gets close. Hold ⌥ Option to grab or click it. It stays macOS-only because Option-to-grab is the only way to catch it.
