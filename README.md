@@ -38,11 +38,13 @@ Then start a **new** Claude chat. The crab shows up by itself and goes away when
 
 **On a Mac:** it also runs on macOS (Apple silicon tested). Use a Python that carries Tk 8.6, because Tk 9 draws the see-through window black: `uv python install 3.11.9`, then `"$(uv python find 3.11.9)" install.py`. The crab stands on the Dock, or on a Dock replacement such as uBar.
 
+**On Linux:** it runs on X11, and on Wayland desktops through XWayland, since the pet is an X11 app. Tested on KDE Plasma 6 (Wayland) and on plain X11; not yet on GNOME. You need a Python with tkinter: your distribution's (`sudo apt install python3-tk`, `sudo dnf install python3-tkinter` or `sudo pacman -S tk`), or a uv Python 3.11.18 or newer (`uv python install 3.11.18`, then `"$(uv python find 3.11.18)" install.py`). Older uv builds, 3.11.9 included, crash on Linux as soon as Tk draws, and the installer checks for that before it installs anything. Run the installer from a terminal inside your desktop session. On KDE Plasma it also adds a small KWin script, so the crab can see and climb native Wayland windows, stand on a floating panel, and follow the pointer anywhere on screen. On other Wayland desktops it only sees X11 windows. With display scaling on, the crab looks smaller than other apps, because X11 apps draw at the screen's full resolution. A pure Wayland session without XWayland can't show it; the installer and `pet.log` say so.
+
 **You need:** Windows, Claude Code or Claude Desktop (Code tab), and [Python](https://www.python.org/downloads/) with tkinter (the normal python.org installer has it). Tested on Python 3.11.
 
 ## What it does
 
-- **Climbs your windows (macOS).** Now and then it climbs the side of an app window that reaches the floor and strolls along the top; drop it on a window and it lands there. It likes the window its own chat runs in best and stays there longer. It rides along when the window moves, lets go when the window closes or gets covered, and may doze off up there. Turn it off with `"window_edges": false` in the pet folder's `settings.json`.
+- **Climbs your windows (macOS and Linux).** Now and then it climbs the side of an app window that reaches the floor and strolls along the top; drop it on a window and it lands there. It likes the window its own chat runs in best and stays there longer. It rides along when the window moves, lets go when the window closes or gets covered, and may doze off up there. Turn it off with `"window_edges": false` in the pet folder's `settings.json`.
 - **Walks, hops and climbs.** It walks along the bottom of your screen (on top of the taskbar when the taskbar is showing), hops, and climbs the outer side walls. Drag it anywhere and let go: it falls, lands, and sticks to screen edges.
 - **One crab per chat.** With two or more chats open, hover a crab for a card with the project name, what that chat is doing, how long it has been working and your 5-hour usage.
 - **A helper crab per subagent**, one size smaller, in its own costume.
@@ -74,7 +76,7 @@ Then start a **new** Claude chat. The crab shows up by itself and goes away when
 
 A small Claude mod (`mod/`) writes one little state file per chat: busy or idle, which tool is running, how many subagents, plan usage. The pet (`pet/crab_pet.py`, Python and tkinter) reads those files and draws the crabs. The mod starts the pet when a chat starts, and the pet notices when chats close. No data leaves your computer.
 
-The installer copies both into your Claude folder (`%USERPROFILE%\.claude`) and adds one entry to its `settings.json` (backed up first).
+The installer copies both into your Claude folder (`%USERPROFILE%\.claude`, or `~/.claude` on macOS and Linux) and adds one entry to its `settings.json` (backed up first). On Linux the pet cuts each crab's window to the crab's own pixels with the X11 SHAPE extension, so the desktop shows around it and clicks there go to the window behind. Under XWayland it uses a window with real transparency instead, because Wayland compositors show a shaped window's whole rectangle while it moves. On KDE Plasma the KWin script (`kwin/`, installed per user under `~/.local/share/kwin/scripts/crabby`) sends the pet where windows, panels and the pointer are over D-Bus.
 
 ## Uninstall
 
@@ -84,7 +86,8 @@ python install.py --uninstall
 
 ## Known limits
 
-- Windows and macOS. On macOS the pet uses about 120 MB of memory, not 50.
+- Windows, macOS and Linux (X11 or XWayland). On macOS the pet uses about 120 MB of memory, not 50.
+- On Linux, *Run from the pointer* and *Get out of the way when I type* aren't available (they lean on macOS-only pieces: the ⌥ key to grab and Accessibility). On Wayland desktops other than KDE Plasma, the crabs only see, and climb, other X11 windows. KDE with different display scaling on different monitors falls back to that too.
 - Works with Claude Desktop (Code tab) and Claude Code.
 - The crabs only appear for chats started after installing.
 

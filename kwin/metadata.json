@@ -1,0 +1,14 @@
+{
+    "KPlugin": {
+        "Id": "crabby",
+        "Name": "Crabby bridge",
+        "Description": "Lets the Crabby desktop pet see windows, panels and the pointer on Wayland.",
+        "Authors": [{ "Name": "Crabby" }],
+        "License": "MIT",
+        "Version": "1.0",
+        "EnabledByDefault": false
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js",
+    "KPackageStructure": "KWin/Script"
+}

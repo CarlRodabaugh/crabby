@@ -32,7 +32,8 @@ LOG = os.path.join(BASE, 'pet.log')
 DEBUG = bool(os.environ.get('CRAB_DEBUG'))
 SETTINGS = os.path.join(BASE, 'settings.json')
 MAC = sys.platform == 'darwin'
-KEY = 'systemTransparent' if MAC else '#fe00fe'  # this colour becomes see-through (and click-through on Windows)
+LINUX = sys.platform.startswith('linux')  # X11, or XWayland under a Wayland desktop
+KEY = 'systemTransparent' if MAC else '#fe00fe'  # this colour becomes see-through (and click-through on Windows; on Linux the window is cut to the crab instead)
 BUSY_STALE_S = 20 * 60     # ignore "busy" from a session that went quiet this long ago
 BOTTOM_MARGIN = 0          # gap between the crab's feet and the bottom edge (0 = standing right on it; was 14)
 STICK_PX = 70              # let go this close to an edge and it sticks
@@ -65,7 +66,7 @@ NAMES = {'other': 'Plain', 'chef': 'Chef', 'pirate': 'Pirate', 'dev': 'Dev', 'st
 if time.localtime().tm_mon != 12 and 'santa' in OUTFITS:
     OUTFITS.remove('santa')  # the Santa hat is for December only
 CLAY = '#d97757'
-UI_FONT, SYM_FONT = ('Helvetica Neue', 'Apple Symbols') if MAC else ('Segoe UI', 'Segoe UI Symbol')
+UI_FONT, SYM_FONT = ('Helvetica Neue', 'Apple Symbols') if MAC else ('DejaVu Sans', 'DejaVu Sans') if LINUX else ('Segoe UI', 'Segoe UI Symbol')
 
 SPR_W, SPR_H = 30, 26      # sprite size in sprite pixels
 PAD, TOP_PAD = 4, 30       # TOP_PAD: room beside the crab for the bubble, hearts and z's
@@ -480,6 +481,1025 @@ if MAC:
                 _cf.CFRelease(h)
 
 
+# ---- Linux: screens, see-through windows and app windows through Xlib (X11 or XWayland; no extra packages) ----
+if LINUX:
+    import array
+    import ctypes.util
+    _XID = ctypes.c_ulong  # Window and Atom are unsigned long in Xlib
+    _XP = ctypes.c_void_p
+    X = {'lib': None, 'dpy': None, 'shape': None, 'xin': None, 'atoms': {}, 'top_t': 0.0}
+    # X runs inside a Wayland desktop. There the compositor (KWin at least) shows a window's whole unshaped drawing while
+    # the window moves or its shape changes, so SHAPE gives a pink box: crabs use a window with real transparency instead.
+    XWAYLAND = bool(os.environ.get('WAYLAND_DISPLAY'))
+
+    class XImage(ctypes.Structure):
+        _fields_ = [('width', ctypes.c_int), ('height', ctypes.c_int), ('xoffset', ctypes.c_int), ('format', ctypes.c_int),
+                    ('data', ctypes.c_void_p), ('byte_order', ctypes.c_int), ('bitmap_unit', ctypes.c_int),
+                    ('bitmap_bit_order', ctypes.c_int), ('bitmap_pad', ctypes.c_int), ('depth', ctypes.c_int),
+                    ('bytes_per_line', ctypes.c_int), ('bits_per_pixel', ctypes.c_int)]
+
+    class XWindowAttributes(ctypes.Structure):
+        _fields_ = [('x', ctypes.c_int), ('y', ctypes.c_int), ('width', ctypes.c_int), ('height', ctypes.c_int),
+                    ('border_width', ctypes.c_int), ('depth', ctypes.c_int), ('visual', _XP), ('root', _XID),
+                    ('class_', ctypes.c_int), ('bit_gravity', ctypes.c_int), ('win_gravity', ctypes.c_int),
+                    ('backing_store', ctypes.c_int), ('backing_planes', ctypes.c_ulong), ('backing_pixel', ctypes.c_ulong),
+                    ('save_under', ctypes.c_int), ('colormap', _XID), ('map_installed', ctypes.c_int), ('map_state', ctypes.c_int),
+                    ('all_event_masks', ctypes.c_long), ('your_event_mask', ctypes.c_long), ('do_not_propagate_mask', ctypes.c_long),
+                    ('override_redirect', ctypes.c_int), ('screen', _XP)]
+
+    class XRectangle(ctypes.Structure):
+        _fields_ = [('x', ctypes.c_short), ('y', ctypes.c_short), ('width', ctypes.c_ushort), ('height', ctypes.c_ushort)]
+
+    class XWindowChanges(ctypes.Structure):
+        _fields_ = [('x', ctypes.c_int), ('y', ctypes.c_int), ('width', ctypes.c_int), ('height', ctypes.c_int),
+                    ('border_width', ctypes.c_int), ('sibling', _XID), ('stack_mode', ctypes.c_int)]
+
+    class XineramaScreenInfo(ctypes.Structure):
+        _fields_ = [('screen_number', ctypes.c_int), ('x_org', ctypes.c_short), ('y_org', ctypes.c_short),
+                    ('width', ctypes.c_short), ('height', ctypes.c_short)]
+
+    class XErrorEvent(ctypes.Structure):
+        _fields_ = [('type', ctypes.c_int), ('display', _XP), ('resourceid', _XID), ('serial', ctypes.c_ulong),
+                    ('error_code', ctypes.c_ubyte), ('request_code', ctypes.c_ubyte), ('minor_code', ctypes.c_ubyte)]
+
+    _XERR = ctypes.CFUNCTYPE(ctypes.c_int, _XP, ctypes.POINTER(XErrorEvent))
+
+    def _xlib(*names):
+        for n in names:
+            if n:
+                try:
+                    return ctypes.cdll.LoadLibrary(n)
+                except OSError:
+                    pass
+        return None
+
+    def linux_open():
+        """Connect to the X server. False, with the reason in pet.log, when there is none (a Wayland session without XWayland)."""
+        disp = os.environ.get('DISPLAY', '')
+        if not disp:
+            log('No X display: DISPLAY is not set. Crabby on Linux needs X11 or XWayland. ' +
+                ('This looks like a Wayland session without XWayland; turn XWayland on (or log in to an X11 session) and start the pet again.'
+                 if os.environ.get('WAYLAND_DISPLAY') else 'Start Claude from a terminal inside your desktop session, not over SSH.'))
+            return False
+        x = _xlib('libX11.so.6', ctypes.util.find_library('X11'))
+        if x is None:
+            log('libX11 not found (install libx11-6 / libX11)')
+            return False
+        x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = _XP, [ctypes.c_char_p]
+        x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = _XID, [_XP]
+        x.XDefaultScreen.restype, x.XDefaultScreen.argtypes = ctypes.c_int, [_XP]
+        x.XDisplayWidth.argtypes = x.XDisplayHeight.argtypes = [_XP, ctypes.c_int]
+        x.XInternAtom.restype, x.XInternAtom.argtypes = _XID, [_XP, ctypes.c_char_p, ctypes.c_int]
+        x.XGetWindowProperty.argtypes = [_XP, _XID, _XID, ctypes.c_long, ctypes.c_long, ctypes.c_int, _XID, ctypes.POINTER(_XID),
+                                         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                                         ctypes.POINTER(_XP)]
+        x.XFree.argtypes = [_XP]
+        x.XQueryTree.argtypes = [_XP, _XID, ctypes.POINTER(_XID), ctypes.POINTER(_XID), ctypes.POINTER(_XP), ctypes.POINTER(ctypes.c_uint)]
+        x.XGetWindowAttributes.argtypes = [_XP, _XID, ctypes.POINTER(XWindowAttributes)]
+        x.XTranslateCoordinates.argtypes = [_XP, _XID, _XID, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                                            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(_XID)]
+        x.XConfigureWindow.argtypes = [_XP, _XID, ctypes.c_uint, ctypes.POINTER(XWindowChanges)]
+        x.XFlush.argtypes = [_XP]
+        x.XSync.argtypes = [_XP, ctypes.c_int]
+        x.XSetWindowBackgroundPixmap.argtypes = [_XP, _XID, _XID]
+        x.XSetErrorHandler.restype, x.XSetErrorHandler.argtypes = _XP, [_XP]
+        dpy = x.XOpenDisplay(None)
+        if not dpy:
+            log('Cannot open X display %s' % disp)
+            return False
+        X.update(lib=x, dpy=dpy, root=x.XDefaultRootWindow(dpy), screen=x.XDefaultScreen(dpy))
+        # An error on this connection (asking about a window that just closed) must not end the pet.
+        # Errors on Tk's own connection still go to the handler that was there before.
+        prev = x.XSetErrorHandler(None)
+        prev_fn = _XERR(prev) if prev else None
+
+        def on_error(d, ev):
+            if d == dpy:
+                return 0
+            return prev_fn(d, ev) if prev_fn else 0
+        X['err'] = _XERR(on_error)  # keep the callback alive
+        x.XSetErrorHandler(ctypes.cast(X['err'], _XP))
+        xe = _xlib('libXext.so.6', ctypes.util.find_library('Xext'))
+        ev, er = ctypes.c_int(0), ctypes.c_int(0)
+        if xe is not None:
+            xe.XShapeQueryExtension.argtypes = [_XP, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+            xe.XShapeCombineRectangles.argtypes = [_XP, _XID, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(XRectangle),
+                                                   ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            if xe.XShapeQueryExtension(dpy, ctypes.byref(ev), ctypes.byref(er)):
+                X['shape'] = xe
+        xi = _xlib('libXinerama.so.1', ctypes.util.find_library('Xinerama'))
+        if xi is not None:
+            xi.XineramaIsActive.argtypes = [_XP]
+            xi.XineramaQueryScreens.restype = ctypes.POINTER(XineramaScreenInfo)
+            xi.XineramaQueryScreens.argtypes = [_XP, ctypes.POINTER(ctypes.c_int)]
+            X['xin'] = xi
+        co = _xlib('libXcomposite.so.1', ctypes.util.find_library('Xcomposite'))  # see-through crabs, exact hover cards
+        if co is not None:
+            co.XCompositeNameWindowPixmap.restype, co.XCompositeNameWindowPixmap.argtypes = _XID, [_XP, _XID]
+            co.XCompositeRedirectWindow.argtypes = co.XCompositeUnredirectWindow.argtypes = [_XP, _XID, ctypes.c_int]
+            x.XGetImage.restype = ctypes.POINTER(XImage)
+            x.XGetImage.argtypes = [_XP, _XID, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+            x.XCreateImage.restype = ctypes.POINTER(XImage)
+            x.XCreateImage.argtypes = [_XP, _XP, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint,
+                                       ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+            x.XPutImage.argtypes = [_XP, _XID, _XP, ctypes.POINTER(XImage), ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+            x.XCreateGC.restype, x.XCreateGC.argtypes = _XP, [_XP, _XID, ctypes.c_ulong, _XP]
+            x.XFreeGC.argtypes = [_XP, _XP]
+            x.XFreePixmap.argtypes = [_XP, _XID]
+            x.XSetWindowBackground.argtypes = [_XP, _XID, ctypes.c_ulong]
+            X['comp'] = co
+        log('Linux: X display %s%s, SHAPE %s, Xinerama %s, window manager %s%s' % (
+            disp, ' (XWayland)' if os.environ.get('WAYLAND_DISPLAY') else '',
+            'yes' if X['shape'] else 'MISSING (libXext not found or no SHAPE extension): crabs show in a pink box',
+            'yes' if xi is not None else 'no (one screen)', 'EWMH' if _prop(X['root'], '_NET_SUPPORTED', 1) else 'none found',
+            (', see-through windows ' + ('yes' if X.get('comp') else 'MISSING (libXcomposite not found): crabs show in a pink box'))
+            if XWAYLAND else ''))
+        return True
+
+    def _atom(name):
+        a = X['atoms'].get(name)
+        if a is None:
+            a = X['atoms'][name] = X['lib'].XInternAtom(X['dpy'], name.encode(), 0)
+        return a
+
+    def _prop(win, name, n=4096):
+        """A window property as a list of numbers (32-bit items: cardinals, windows, atoms), or None when it is not set."""
+        x = X['lib']
+        typ, fmt, cnt, after, data = _XID(), ctypes.c_int(0), ctypes.c_ulong(0), ctypes.c_ulong(0), _XP()
+        if x.XGetWindowProperty(X['dpy'], win, _atom(name), 0, n, 0, 0, ctypes.byref(typ), ctypes.byref(fmt), ctypes.byref(cnt),
+                                ctypes.byref(after), ctypes.byref(data)) != 0:
+            return None
+        try:
+            if not data.value or fmt.value != 32:
+                return None
+            arr = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))  # Xlib hands 32-bit items over as C longs
+            return [arr[i] & 0xFFFFFFFF for i in range(cnt.value)]
+        finally:
+            if data.value:
+                x.XFree(data)
+
+    def _attrs(win):
+        a = XWindowAttributes()
+        return a if X['lib'].XGetWindowAttributes(X['dpy'], win, ctypes.byref(a)) else None
+
+    def _geom(win, frame=False):
+        """Where a window is on screen: (left, top, right, bottom), or None when it is not showing.
+        frame=True adds the title bar and borders the window manager draws, and leaves out the invisible shadow GTK draws itself."""
+        a = _attrs(win)
+        if a is None or a.map_state != 2:  # IsViewable: mapped, and so is everything around it (not minimized, not on another desktop)
+            return None
+        rx, ry, ch = ctypes.c_int(0), ctypes.c_int(0), _XID()
+        if not X['lib'].XTranslateCoordinates(X['dpy'], win, X['root'], 0, 0, ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(ch)):
+            return None
+        l, t, r, b = rx.value, ry.value, rx.value + a.width, ry.value + a.height
+        if frame:
+            fe = _prop(win, '_NET_FRAME_EXTENTS', 4)
+            if fe and len(fe) == 4:
+                l, r, t, b = l - fe[0], r + fe[1], t - fe[2], b + fe[3]
+            ge = _prop(win, '_GTK_FRAME_EXTENTS', 4)
+            if ge and len(ge) == 4:
+                l, r, t, b = l + ge[0], r - ge[1], t + ge[2], b - ge[3]
+        return l, t, r, b
+
+    _WINFO = {}  # window id -> (type, pid): neither changes while the window lives
+
+    def _winfo(win):
+        got = _WINFO.get(win)
+        if got is None:
+            types = _prop(win, '_NET_WM_WINDOW_TYPE', 16) or []
+            kind = 'normal'
+            for name in ('DOCK', 'DESKTOP', 'TOOLBAR', 'MENU', 'UTILITY', 'SPLASH', 'DIALOG', 'NORMAL'):
+                if _atom('_NET_WM_WINDOW_TYPE_' + name) in types:
+                    kind = name.lower()
+                    break
+            pid = (_prop(win, '_NET_WM_PID', 1) or [0])[0]
+            got = _WINFO[win] = (kind, pid)
+        return got
+
+    def _clients(name='_NET_CLIENT_LIST_STACKING'):
+        """The window manager's list of app windows (bottom to top for the stacking list); [] without an EWMH window manager."""
+        wins = _prop(X['root'], name, 65536)
+        if wins is None and name != '_NET_CLIENT_LIST':
+            wins = _prop(X['root'], '_NET_CLIENT_LIST', 65536)
+        wins = wins or []
+        live = set(wins)
+        for k in [k for k in _WINFO if k not in live]:
+            del _WINFO[k]
+        return wins
+
+    def linux_screens():
+        """[(work, full, primary)] in root (Tk) coordinates, the first one primary. The work area leaves out panels:
+        the window manager's per-monitor work areas when it publishes them (GNOME), else _NET_WORKAREA."""
+        d = bridge_data()
+        if d is not None and d.get('outs'):
+            return bridge_screens(d)
+        x, dpy = X['lib'], X['dpy']
+        fulls = []
+        xi = X['xin']
+        if xi is not None and xi.XineramaIsActive(dpy):
+            n = ctypes.c_int(0)
+            p = xi.XineramaQueryScreens(dpy, ctypes.byref(n))
+            if p:
+                try:
+                    for i in range(n.value):
+                        s = p[i]
+                        f = (s.x_org, s.y_org, s.x_org + s.width, s.y_org + s.height)
+                        if not any(min(g[2], f[2]) > max(g[0], f[0]) and min(g[3], f[3]) > max(g[1], f[1]) for g in fulls):
+                            fulls.append(f)  # one overlapping a screen listed before it is a mirror of that screen
+                finally:
+                    x.XFree(ctypes.cast(p, _XP))
+        if not fulls:
+            fulls = [(0, 0, x.XDisplayWidth(dpy, X['screen']), x.XDisplayHeight(dpy, X['screen']))]
+        root = X['root']
+        desk = (_prop(root, '_NET_CURRENT_DESKTOP', 1) or [0])[0]
+        areas = _prop(root, '_GTK_WORKAREAS_D%d' % desk) or []
+        if not areas:
+            wa = _prop(root, '_NET_WORKAREA') or []
+            areas = wa[desk * 4:desk * 4 + 4] if len(wa) >= desk * 4 + 4 else wa[:4]
+        rects = [areas[i:i + 4] for i in range(0, len(areas) - 3, 4)]
+        out = []
+        for i, f in enumerate(fulls):
+            work = f
+            for ax, ay, aw, ah in rects:
+                l, t, r, b = max(f[0], ax), max(f[1], ay), min(f[2], ax + aw), min(f[3], ay + ah)
+                if r - l >= (f[2] - f[0]) // 2 and b - t >= (f[3] - f[1]) // 2:  # this area belongs to this screen
+                    work = (l, t, r, b)
+                    break
+            out.append((work, f, i == 0))
+        return out
+
+    def linux_bars():
+        """Panels and docks on screen (window type DOCK): [(left, top, right, bottom)]."""
+        if bridge_data() is not None:
+            return []  # bridge_screens() has already put the floor on them
+        out = []
+        for w in _clients('_NET_CLIENT_LIST'):
+            if _winfo(w)[0] == 'dock':
+                r = _geom(w)
+                if r:
+                    out.append(r)
+        return out
+
+    def linux_apply_bars(mons):
+        """A wide, low panel along the bottom of a screen counts as the floor: the crab stands on top of it
+        (also an auto-hide panel that is showing, which the work area leaves out)."""
+        for bl, bt, br, bb in linux_bars():
+            for m in mons:
+                l, t, r, b = m.full
+                if bl <= l + 4 and br >= r - 4 and abs(bb - b) <= 4 and 12 <= bb - bt <= (b - t) // 4:
+                    wl, wt, wr, wb = m.work
+                    m.work = (wl, wt, wr, min(wb, bt))
+
+    def linux_windows():
+        """Normal app windows on screen, front to back: [(id, left, top, right, bottom)]. Also notes each window's app in WIN_PID."""
+        d = bridge_data()
+        if d is not None:
+            return bridge_windows(d)
+        out, me = [], os.getpid()
+        WIN_PID.clear()
+        hidden = _atom('_NET_WM_STATE_HIDDEN')
+        for w in reversed(_clients()):
+            kind, pid = _winfo(w)
+            if kind not in ('normal', 'dialog') or pid == me:
+                continue
+            if hidden in (_prop(w, '_NET_WM_STATE', 32) or ()):
+                continue  # minimized
+            r = _geom(w, frame=True)
+            if not r or r[2] - r[0] < 160 or r[3] - r[1] < 90:
+                continue
+            out.append((w,) + r)
+            if pid:
+                WIN_PID[w] = pid
+        return out
+
+    # ---- KWin bridge (Plasma on Wayland): an X11 app can't see native Wayland windows or the pointer over them, so a
+    # small KWin script (installed by install.py) sends them over D-Bus. A plain-Python D-Bus listener, no extra modules.
+    import socket
+    import struct
+    import threading
+    BRIDGE = {'t': 0.0, 'data': None, 'state': ''}
+    BRIDGE_NAME, BRIDGE_FRESH_S = 'org.crabby.Pet', 2.0
+
+
+    def _dbus_pad(buf, n):
+        return buf + b'\0' * (-len(buf) % n)
+
+
+    def _dbus_str(buf, s, sig='s'):
+        b = s.encode()
+        buf = _dbus_pad(buf, 4) if sig in 'so' else buf
+        return buf + (struct.pack('<I', len(b)) if sig in 'so' else struct.pack('<B', len(b))) + b + b'\0'
+
+
+    def _dbus_message(mtype, serial, fields, body=b'', sig='', flags=0):
+        """fields: [(code, type char, value)]"""
+        if sig:
+            fields = fields + [(8, 'g', sig)]
+        arr = b''
+        for code, t, v in fields:
+            arr = _dbus_pad(arr, 8) + struct.pack('<B', code)
+            arr = _dbus_str(arr, t, 'g')  # the variant's signature
+            if t == 'u':
+                arr = _dbus_pad(arr, 4) + struct.pack('<I', v)
+            else:
+                arr = _dbus_str(arr, v, t)
+        head = struct.pack('<cBBBII', b'l', mtype, flags, 1, len(body), serial) + struct.pack('<I', len(arr)) + arr
+        return _dbus_pad(head, 8) + body
+
+
+    def _dbus_read_str(buf, off, sig):
+        if sig == 'g':
+            n = buf[off]
+            return buf[off + 1:off + 1 + n].decode(), off + 2 + n
+        off += -off % 4
+        n = struct.unpack_from('<I', buf, off)[0]
+        return buf[off + 4:off + 4 + n].decode('utf-8', 'replace'), off + 5 + n
+
+
+    def _dbus_parse(buf):
+        """(type, flags, serial, fields dict, body bytes) for one complete message, or None if more bytes are needed."""
+        if len(buf) < 16:
+            return None
+        if buf[0:1] != b'l':
+            raise ValueError('big-endian D-Bus message')
+        mtype, flags = buf[1], buf[2]
+        blen, serial, alen = struct.unpack_from('<III', buf, 4)
+        hend = 16 + alen
+        total = hend + (-hend % 8) + blen
+        if len(buf) < total:
+            return None
+        fields, off = {}, 16
+        while off < hend:
+            off += -off % 8
+            code = buf[off]
+            t, off = _dbus_read_str(buf, off + 1, 'g')
+            if t == 'u':
+                off += -off % 4
+                fields[code] = struct.unpack_from('<I', buf, off)[0]
+                off += 4
+            elif t in 'sog':
+                fields[code], off = _dbus_read_str(buf, off, t)
+            else:
+                raise ValueError('header field type ' + t)
+        body = buf[total - blen:total]
+        return (mtype, flags, serial, fields, body), total
+
+
+    class BridgeListener(threading.Thread):
+        """Calls on_update(text) on its own thread for each Update(s) call. Gives up quietly (alive=False) on any error."""
+
+        def __init__(self, on_update, log=lambda s: None):
+            threading.Thread.__init__(self, daemon=True)
+            self.on_update, self.log, self.serial, self.alive = on_update, log, 0, False
+
+        def _send(self, sock, *a, **kw):
+            self.serial += 1
+            sock.sendall(_dbus_message(*((a[0], self.serial) + a[1:]), **kw))
+            return self.serial
+
+        def run(self):
+            try:
+                self._run()
+            except Exception as e:
+                self.log('KWin bridge listener stopped: %r' % (e,))
+            self.alive = False
+
+        def _run(self):
+            addr = os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')
+            path = next((p.split('=', 1)[1] for p in addr.split(';')[0].split(',') if p.startswith(('unix:path=', 'path='))), None)
+            if path is None or 'abstract=' in addr.split(';')[0]:
+                raise OSError('unsupported bus address %r' % addr)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(path.replace('unix:path=', ''))
+            sock.sendall(b'\0AUTH EXTERNAL ' + str(os.getuid()).encode().hex().encode() + b'\r\n')
+            line = b''
+            while not line.endswith(b'\r\n'):
+                line += sock.recv(256)
+            if not line.startswith(b'OK'):
+                raise OSError('D-Bus auth refused: %r' % line)
+            sock.sendall(b'BEGIN\r\n')
+            bus = [(1, 'o', '/org/freedesktop/DBus'), (2, 's', 'org.freedesktop.DBus'), (6, 's', 'org.freedesktop.DBus')]
+            self._send(sock, 1, bus + [(3, 's', 'Hello')])
+            name = _dbus_pad(_dbus_str(b'', BRIDGE_NAME), 4) + struct.pack('<I', 4)  # DBUS_NAME_FLAG_DO_NOT_QUEUE
+            want = self._send(sock, 1, bus + [(3, 's', 'RequestName')], name, 'su')
+            buf, owned = b'', False
+            while True:
+                got = _dbus_parse(buf)
+                if got is None:
+                    more = sock.recv(65536)
+                    if not more:
+                        raise OSError('bus closed the connection')
+                    buf += more
+                    continue
+                (mtype, flags, serial, f, body), used = got
+                buf = buf[used:]
+                if mtype == 2 and f.get(5) == want:  # the RequestName reply
+                    code = struct.unpack_from('<I', body, 0)[0]
+                    if code not in (1, 4):  # primary owner, or already the owner
+                        raise OSError('bus name %s is taken (%d)' % (BRIDGE_NAME, code))
+                    owned, self.alive = True, True
+                    self.log('KWin bridge: listening as %s' % BRIDGE_NAME)
+                elif mtype == 3 and f.get(5) == want:
+                    raise OSError('RequestName failed')
+                elif mtype == 1 and owned:  # a method call
+                    if f.get(3) == 'Update' and f.get(8) == 's':
+                        text, _ = _dbus_read_str(body, 0, 's')
+                        try:
+                            self.on_update(text)
+                        except Exception:
+                            pass
+                    if not flags & 1:  # the caller wants a reply
+                        self._send(sock, 2, [(5, 'u', serial), (6, 's', f.get(7, ''))])
+
+    def _bridge_update(text):
+        BRIDGE['data'], BRIDGE['t'] = json.loads(text), time.time()
+
+    def linux_bridge_start():
+        try:
+            BridgeListener(_bridge_update, log).start()
+        except Exception:
+            log('KWin bridge listener could not start: ' + traceback.format_exc())
+
+    def _bridge_scaled(d, f):
+        """The snapshot in X pixels: KWin's logical coordinates times f (one cached copy per snapshot)."""
+        if f == 1:
+            return d
+        key = (id(d), f)
+        if BRIDGE.get('scaled_key') != key:
+            r = lambda v: [int(round(c * f)) for c in v]
+            BRIDGE['scaled'] = dict(d, wins=[[w[0]] + r(w[1:5]) + list(w[5:]) for w in d.get('wins') or []],
+                                    docks=[r(v) for v in d.get('docks') or []], cur=r(d['cur']) if d.get('cur') else None,
+                                    outs=[dict(o, g=r(o['g']), max=r(o.get('max') or o['g'])) for o in d.get('outs') or []])
+            BRIDGE['scaled_key'] = key
+        return BRIDGE['scaled']
+
+    def bridge_data():
+        """The KWin script's latest snapshot while it is fresh, in X's pixels, else None (then the X11 view is used, as on
+        any other desktop). KWin reports logical pixels. With Plasma's default for X11 apps ("apply scaling themselves")
+        X runs in physical pixels, so X = KWin x the screen's scale; with "scaled by the system" they are the same. Mixed
+        scales on several screens don't map onto one factor: then the X11 view is used."""
+        d = BRIDGE['data']
+        state, f = '', 1
+        if d is None or not 0 <= time.time() - BRIDGE['t'] < BRIDGE_FRESH_S:
+            state, d = 'stale' if d is not None else '', None
+        else:
+            outs = d.get('outs') or []
+            w = max([o['g'][0] + o['g'][2] for o in outs] or [0])
+            h = max([o['g'][1] + o['g'][3] for o in outs] or [0])
+            x, dpy = X['lib'], X['dpy']
+            xw, xh = x.XDisplayWidth(dpy, X['screen']), x.XDisplayHeight(dpy, X['screen'])
+            scales = {round(float(o.get('scale') or 1), 3) for o in outs}
+            if not w or not h:
+                state, d = 'scaled', None
+            elif (w, h) == (xw, xh):
+                state = 'on'
+            elif len(scales) == 1 and abs(w * scales.copy().pop() - xw) <= 2 and abs(h * scales.copy().pop() - xh) <= 2:
+                f, state = scales.pop(), 'on-scaled'
+            else:
+                state, d = 'scaled', None  # mixed scales, or a size that doesn't match any one factor
+        if state != BRIDGE['state']:
+            BRIDGE['state'] = state
+            log({'on': 'KWin bridge: using it (windows, panels and pointer from KWin)',
+                 'on-scaled': 'KWin bridge: using it, KWin coordinates x %s for X (display scaling)' % f,
+                 'stale': 'KWin bridge: no news for a while; using X11 again',
+                 'scaled': 'KWin bridge: screen sizes do not match X by one scale factor (mixed display scaling?); using X11'
+                 }.get(state, 'KWin bridge: off'))
+        return _bridge_scaled(d, f) if d is not None else None
+
+    def linux_pointer(win):
+        """Where the pointer is. X only knows while it is over an X11 window; the bridge knows everywhere."""
+        d = bridge_data()
+        if d is not None and d.get('cur'):
+            return tuple(d['cur'])
+        return win.winfo_pointerxy()
+
+    def bridge_screens(d):
+        """linux_screens() from the bridge: KWin's maximize area per screen, with the floor on the top edge of a bottom
+        panel. A floating Plasma panel's window has a margin around the bar that the work area doesn't leave out."""
+        out = []
+        for i, o in enumerate(d['outs']):
+            gx, gy, gw, gh = o['g']
+            f = (gx, gy, gx + gw, gy + gh)
+            mx, my, mw, mh = o.get('max') or o['g']
+            work = [mx, my, mx + mw, my + mh]
+            for dx, dy, dw, dh in d.get('docks') or ():
+                if dx <= f[0] + 4 and dx + dw >= f[2] - 4 and abs(dy + dh - f[3]) <= 4 and 12 <= dh <= gh // 4:
+                    strut = f[3] - work[3]
+                    # Plasma lowers a floating panel onto the screen edge while a window touches it; its window stays
+                    # the same size either way. Lowered: the bar fills the reserved strip, the work area is right.
+                    touched = any(l < dx + dw and l + w > dx and t < dy + dh and t + h >= dy
+                                  for _, l, t, w, h, *_ in d.get('wins') or ())
+                    if strut <= 0:  # auto-hide, showing: stand on it
+                        work[3] = min(work[3], dy)
+                    elif strut < dh and not touched:  # floating: the bar sits in the middle of its window
+                        work[3] = min(work[3], dy + (dh - strut) // 2)
+            out.append((tuple(work), f, i == 0))
+        return out
+
+    def bridge_windows(d):
+        """linux_windows() from the bridge: app windows front to back, every app (native Wayland ones too)."""
+        out, me = [], os.getpid()
+        WIN_PID.clear()
+        for wid, l, t, w, h, pid, kind, cls, full in reversed(d.get('wins') or []):
+            if pid == me or w < 160 or h < 90:
+                continue
+            out.append((wid, l, t, l + w, t + h))
+            if pid:
+                WIN_PID[wid] = pid
+        return out
+
+    def linux_keep_on_top():
+        """Crab windows sit in the plain X stacking order, so a window you click comes up over them. Put every crab that
+        an app window got above right back over the topmost app window (not over menus and popups, which sit higher)."""
+        now = time.time()
+        if 0 <= now - X['top_t'] < 0.9:
+            return
+        X['top_t'] = now
+        ours = {v[0] for v in SHAPED.values()}
+        if not ours:
+            return
+        x, dpy = X['lib'], X['dpy']
+        rt, par, kids, n = _XID(), _XID(), _XP(), ctypes.c_uint(0)
+        if not x.XQueryTree(dpy, X['root'], ctypes.byref(rt), ctypes.byref(par), ctypes.byref(kids), ctypes.byref(n)) or not kids.value:
+            return
+        try:
+            arr = ctypes.cast(kids, ctypes.POINTER(_XID))
+            order = [arr[i] for i in range(n.value)]  # bottom to top
+        finally:
+            x.XFree(kids)
+        top_app = None
+        for i in range(len(order) - 1, -1, -1):
+            w = order[i]
+            if w in ours:
+                continue
+            a = _attrs(w)
+            if a is not None and a.map_state == 2 and not a.override_redirect:
+                top_app = i
+                break
+        if top_app is None:
+            return
+        ch = XWindowChanges()
+        ch.sibling, ch.stack_mode = order[top_app], 0  # Above
+        moved = False
+        for w in order[:top_app]:
+            if w in ours:
+                x.XConfigureWindow(dpy, w, 0x20 | 0x40, ctypes.byref(ch))  # CWSibling | CWStackMode
+                moved = True
+        if moved:
+            x.XFlush(dpy)
+
+    SHAPED = {}       # Tk window id -> (the X window that gets the shape, the drawing it was cut to)
+    SHAPE_CACHE = {}  # drawing -> (count, XRectangle array)
+
+    def _rows(pts, grow=0):
+        """Fill a convex outline row by row: {y: (x_from, x_to)}, grown by `grow` pixels all round."""
+        xs, ys = pts[0::2], pts[1::2]
+        n = len(xs)
+        rows = {}
+        if n < 2:
+            return rows
+        for y in range(int(math.floor(min(ys))), int(math.ceil(max(ys)))):
+            yc, lo, hi = y + 0.5, None, None
+            for i in range(n):
+                ax, ay, bx, by = xs[i], ys[i], xs[(i + 1) % n], ys[(i + 1) % n]
+                if (ay <= yc < by) or (by <= yc < ay):
+                    xx = ax + (yc - ay) * (bx - ax) / (by - ay)
+                    lo, hi = (xx, xx) if lo is None else (min(lo, xx), max(hi, xx))
+            if lo is not None:
+                rows[y] = (lo, hi)
+        if grow and rows:
+            g = int(math.ceil(grow))
+            ys_ = sorted(rows)
+            grown = {}
+            for y in range(ys_[0] - g, ys_[-1] + g + 1):  # a rounded pen: rows further away widen this one less
+                near = [(rows[k][0] - max(0.0, grow - abs(k - y)), rows[k][1] + max(0.0, grow - abs(k - y)))
+                        for k in range(y - g, y + g + 1) if k in rows]
+                if near:
+                    grown[y] = (min(v[0] for v in near), max(v[1] for v in near))
+            rows = grown
+        return rows
+
+    def _spline(pts):
+        """The outline Tk draws for a smooth (closed) polygon: quadratic curves between the edges' midpoints."""
+        P = list(zip(pts[0::2], pts[1::2]))
+        if len(P) > 2 and P[0] == P[-1]:
+            P.pop()
+        out, n = [], len(P)
+        for i in range(n):
+            (ax, ay), (cx, cy), (bx, by) = P[i - 1], P[i], P[(i + 1) % n]
+            s0, s1 = ((ax + cx) / 2, (ay + cy) / 2), ((cx + bx) / 2, (cy + by) / 2)
+            for k in range(5):
+                t = k / 5.0
+                out += [(1 - t) ** 2 * s0[0] + 2 * t * (1 - t) * cx + t * t * s1[0], (1 - t) ** 2 * s0[1] + 2 * t * (1 - t) * cy + t * t * s1[1]]
+        return out
+
+    def _mark_rows(mk):
+        """The pixel rows one drawn item covers: [{y: (x_from, x_to)}]."""
+        kind, c, outline, width, smooth = mk
+        e = width / 2.0 if outline != '' else 0.0  # Tk centres an outline on the edge: half of it sits outside
+        if kind == 'rectangle':
+            x0, y0, x1, y1 = min(c[0], c[2]), min(c[1], c[3]), max(c[0], c[2]), max(c[1], c[3])
+            return [{y: (x0 - e, x1 + e) for y in range(int(math.floor(y0 - e + 0.5)), int(math.floor(y1 + e + 0.5)))}]
+        if kind == 'oval':
+            x0, y0, x1, y1 = min(c[0], c[2]), min(c[1], c[3]), max(c[0], c[2]), max(c[1], c[3])
+            g = -1.0 if e else -0.5  # X draws an oval a little inside its box: better to clip an edge pixel than to show a pink one
+            rx, ry, mx, my = (x1 - x0) / 2.0 + g, (y1 - y0) / 2.0 + g, (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            pts = []
+            for i in range(24):
+                a = i * math.pi / 12
+                pts += [mx + rx * math.cos(a), my + ry * math.sin(a)]
+            return [_rows(pts)]
+        if kind == 'polygon':
+            return [_rows(_spline(c) if smooth else list(c), max(0.0, e - 0.5))]  # a hair inside: no pink at the corners
+        if kind == 'line':  # each segment as a thin box, width wide
+            out, hw = [], max(width, 1) / 2.0
+            for i in range(0, len(c) - 3, 2):
+                ax, ay, bx, by = c[i:i + 4]
+                d = math.hypot(bx - ax, by - ay)
+                if d < 0.01:
+                    continue
+                nx, ny = -(by - ay) / d * hw, (bx - ax) / d * hw
+                out.append(_rows([ax + nx, ay + ny, bx + nx, by + ny, bx - nx, by - ny, ax - nx, ay - ny]))
+            return out
+        return []
+
+    def _shape_rects(marks):
+        """A drawing as a list of X rectangles, merged row by row (cached: a walking crab only has a few different frames)."""
+        got = SHAPE_CACHE.get(marks)
+        if got is not None:
+            return got
+        rows = {}
+        for mk in marks:
+            for part in _mark_rows(mk):
+                for y, (lo, hi) in part.items():
+                    a, b = int(math.floor(lo + 0.5)), int(math.floor(hi + 0.5))
+                    if b > a:
+                        rows.setdefault(y, []).append((a, b))
+        bands = []  # (x0, x1, y0, y1): runs of rows with the same spans become one rectangle each
+        prev, start = None, None
+        for y in sorted(rows):
+            segs, merged = sorted(rows[y]), []
+            for a, b in segs:
+                if merged and a <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], b)
+                else:
+                    merged.append([a, b])
+            key = tuple(map(tuple, merged))
+            if key == prev and y == last + 1:
+                last = y
+                continue
+            if prev is not None:
+                bands += [(a, b, start, last + 1) for a, b in prev]
+            prev, start, last = key, y, y
+        if prev is not None:
+            bands += [(a, b, start, last + 1) for a, b in prev]
+        arr = (XRectangle * max(1, len(bands)))()
+        for i, (a, b, y0, y1) in enumerate(bands):
+            arr[i].x, arr[i].y, arr[i].width, arr[i].height = max(-32768, a), max(-32768, y0), min(65535, b - a), min(65535, y1 - y0)
+        if len(SHAPE_CACHE) > 600:
+            SHAPE_CACHE.clear()
+        got = SHAPE_CACHE[marks] = (len(bands), arr)
+        return got
+
+    def linux_shape(win, marks, tk_flush=None):
+        """Cut a crab window (or its hover card) down to what is drawn on it: the rest shows the desktop and lets clicks
+        through (X11 SHAPE). False while the X server does not have the window yet; the caller tries again on its next frame.
+        tk_flush: makes Tk put the new drawing on screen. Tk draws over its own connection, later, so for a window that
+        already has a shape this goes: cut to old-and-new, let Tk draw, then cut to new. No step shows a pink pixel."""
+        if X['shape'] is None or X['dpy'] is None:
+            return True  # no SHAPE extension: the window stays a plain box (logged at start)
+        try:
+            wid = int(win.winfo_id())
+        except Exception:
+            return True
+        x, dpy = X['lib'], X['dpy']
+        got = SHAPED.get(wid)
+        target, wins = (got[0], got[2]) if got else (None, ())
+        if target is None or target == wid:  # Tk puts each toplevel in a wrapper window: that one sits on the desktop and gets the shape
+            rt, par, kids, n = _XID(), _XID(), _XP(), ctypes.c_uint(0)
+            if not x.XQueryTree(dpy, wid, ctypes.byref(rt), ctypes.byref(par), ctypes.byref(kids), ctypes.byref(n)):
+                return False  # Tk has not sent the window to the X server yet
+            inner = []
+            if kids.value:
+                arr_ = ctypes.cast(kids, ctypes.POINTER(_XID))
+                inner = [arr_[i] for i in range(n.value)]
+                x.XFree(kids)
+            tries = X.setdefault('tries', {})
+            if par.value == X['root'] and tries.get(wid, 0) < 30:
+                tries[wid] = tries.get(wid, 0) + 1
+                return False  # not in its wrapper yet
+            tries.pop(wid, None)
+            target = par.value if par.value != X['root'] else wid
+            wins = tuple(set([target, wid] + inner))
+        if got and got[1] == marks and got[0] == target:
+            return True
+        n, arr = _shape_rects(marks)
+        if got and tk_flush is not None:
+            X['shape'].XShapeCombineRectangles(dpy, target, 0, 0, 0, arr, n, 2, 0)  # ShapeIntersect: only what both drawings cover
+            x.XSync(dpy, 0)
+            tk_flush()
+        # No background: where a bigger shape uncovers part of the window, X would paint it pink until Tk redraws; without
+        # one it keeps what was on screen there (the desktop) for that moment. Set every time, after Tk's own requests:
+        # Tk puts the canvas's background back whenever the canvas is resized (a crab turning onto a wall).
+        for w in wins:
+            x.XSetWindowBackgroundPixmap(dpy, w, 0)
+        X['shape'].XShapeCombineRectangles(dpy, target, 0, 0, 0, arr, n, 0, 0)  # ShapeBounding, ShapeSet, Unsorted
+        x.XFlush(dpy)
+        SHAPED[wid] = (target, marks, wins)
+        return True
+
+    def linux_unshape(win):
+        """Forget a window that is about to close."""
+        try:
+            SHAPED.pop(int(win.winfo_id()), None)
+        except Exception:
+            pass
+
+    def linux_show_shaped(t, cv, x, y, tries=0):
+        """Show a new hover card only once its shape is set, so it never flashes up as a pink box."""
+        try:
+            if linux_shape(t, cv.marks) or tries >= 25:
+                exact = linux_exact_shape(t, cv)
+                t.geometry('+%d+%d' % (x, y))
+                if not exact:
+                    t.after(50, lambda: linux_trim_shape(t, cv))
+            else:
+                t.after(20, lambda: linux_show_shaped(t, cv, x, y, tries + 1))
+        except Exception:
+            pass
+
+    def linux_exact_shape(t, cv):
+        """Cut a still window (the hover card) to exactly the pixels Tk drew, read back from the window itself. The shape
+        worked out from the drawing (_shape_rects) can be a pixel off where Tk smooths a curve, which shows a pink dot.
+        The window is redirected for the moment (automatic: no change on screen) so its drawing can be read off screen."""
+        co, x, dpy = X.get('comp'), X['lib'], X['dpy']
+        got = SHAPED.get(int(t.winfo_id()))
+        if co is None or X['shape'] is None or not got:
+            return False
+        target = got[0]
+        a = _attrs(target)
+        if a is None or a.width <= 0 or a.height <= 0:
+            return False
+        w, h = a.width, a.height
+        co.XCompositeRedirectWindow(dpy, target, 0)  # CompositeRedirectAutomatic
+        try:
+            # A newly redirected window starts with an empty pixmap, and an off-screen one gets no Expose to repaint it:
+            # have Tk paint the whole canvas again (a new background does), then wait until the X server has it.
+            x.XSync(dpy, 0)
+            cv.configure(bg=cv.cget('bg'))
+            t.update_idletasks()
+            t.winfo_pointerxy()
+            pm = co.XCompositeNameWindowPixmap(dpy, target)
+            img = x.XGetImage(dpy, pm, 0, 0, w, h, 0xFFFFFFFF, 2)
+            x.XFreePixmap(dpy, pm)
+            if not img:
+                return False
+            im = img.contents
+            try:
+                if im.bits_per_pixel != 32:
+                    return False
+                raw, bpl = ctypes.string_at(im.data, im.bytes_per_line * h), im.bytes_per_line
+            finally:
+                x.XFree(im.data)
+                x.XFree(img)
+        finally:
+            co.XCompositeUnredirectWindow(dpy, target, 0)
+        key = int(KEY[1:], 16)
+        px = array.array('I')
+        px.frombytes(raw)
+        stride = bpl // 4
+        rects = []
+        for j in range(h):
+            row, i = px[j * stride:j * stride + w], 0
+            while i < w:
+                if row[i] & 0xFFFFFF == key:
+                    i += 1
+                    continue
+                k = i
+                while k < w and row[k] & 0xFFFFFF != key:
+                    k += 1
+                rects.append((i, j, k - i, 1))
+                i = k
+        n0, arr0 = _shape_rects(cv.marks)
+        expect = sum(arr0[i].width * arr0[i].height for i in range(n0))
+        if not expect or abs(sum(r[2] for r in rects) - expect) > expect * 0.1:
+            return False  # not a real reading (Tk had not painted it): keep the worked-out shape
+        arr = (XRectangle * len(rects))(*[XRectangle(*r) for r in rects])
+        X['shape'].XShapeCombineRectangles(dpy, target, 0, 0, 0, arr, len(rects), 0, 1)  # ShapeBounding, ShapeSet, YSorted
+        x.XFlush(dpy)
+        return True
+
+    def linux_trim_shape(t, cv):
+        """Plain X11 (where an off-screen window can't be read): once the card is on screen, read it and cut out any
+        key-colour pixel inside its shape, such as the dot where Tk's rounded corner and the worked-out shape differ."""
+        x, dpy = X['lib'], X['dpy']
+        got = SHAPED.get(int(t.winfo_id())) if t.winfo_exists() else None
+        if not got or X['shape'] is None or X.get('comp') is None:  # (X['comp'] also means XGetImage is set up)
+            return
+        target = got[0]
+        n0, arr0 = _shape_rects(cv.marks)
+        if not n0:
+            return
+        w = max(arr0[i].x + arr0[i].width for i in range(n0))
+        h = max(arr0[i].y + arr0[i].height for i in range(n0))
+        img = x.XGetImage(dpy, target, 0, 0, w, h, 0xFFFFFFFF, 2)  # NULL (error ignored) if it isn't all on screen
+        if not img:
+            return
+        im = img.contents
+        try:
+            if im.bits_per_pixel != 32:
+                return
+            raw, bpl = ctypes.string_at(im.data, im.bytes_per_line * h), im.bytes_per_line
+        finally:
+            x.XFree(im.data)
+            x.XFree(img)
+        key = int(KEY[1:], 16)
+        px = array.array('I')
+        px.frombytes(raw)
+        stride, rects, cut = bpl // 4, [], 0
+        for i in range(n0):
+            r = arr0[i]
+            for j in range(r.y, r.y + r.height):
+                if not 0 <= j < h:
+                    continue
+                a = r.x
+                for k in range(r.x, r.x + r.width + 1):
+                    if k == r.x + r.width or px[j * stride + k] & 0xFFFFFF == key:
+                        if k > a:
+                            rects.append((a, j, k - a, 1))
+                        cut += k < r.x + r.width
+                        a = k + 1
+        if not cut or not rects:
+            return
+        arr = (XRectangle * len(rects))(*[XRectangle(*q) for q in rects])
+        X['shape'].XShapeCombineRectangles(dpy, target, 0, 0, 0, arr, len(rects), 0, 0)
+        x.XFlush(dpy)
+
+    def _top(win):
+        """The window Tk puts around a toplevel, the one that sits on the desktop; None while the X server lacks it."""
+        x, dpy = X['lib'], X['dpy']
+        rt, par, kids, n = _XID(), _XID(), _XP(), ctypes.c_uint(0)
+        try:
+            wid = int(win.winfo_id())
+        except Exception:
+            return None
+        if not x.XQueryTree(dpy, wid, ctypes.byref(rt), ctypes.byref(par), ctypes.byref(kids), ctypes.byref(n)):
+            return None
+        if kids.value:
+            x.XFree(kids)
+        return par.value if par.value != X['root'] else wid
+
+    ARGB_CACHE = {}  # a drawing's pixels -> the same with alpha (a walking crab only has a few different frames)
+
+    def linux_present(st, src, dst, w, h, marks):
+        """XWayland: copy what Tk drew on the hidden canvas window src into the 32-bit window dst, with the key colour made
+        fully transparent, in one request (so the compositor never sees half of it). XWayland keeps every toplevel's
+        drawing in a pixmap of its own, even off screen, which is where it is read from. False until both windows exist."""
+        x, dpy, co = X['lib'], X['dpy'], X['comp']
+        s, d = _top(src), _top(dst)
+        if not s or not d:
+            return False
+        a = _attrs(s)
+        if a is None or (a.width, a.height) != (w, h):
+            return False  # Tk has not resized the hidden window to the canvas yet
+        # Named again for every frame: XWayland can give the window a new pixmap (a resize, a remap), and an old name
+        # keeps showing the old drawing.
+        pm = co.XCompositeNameWindowPixmap(dpy, s)
+        inner = int(dst.winfo_id())  # Tk's window inside d, covering it: the one that shows
+        if st.get('d') != d or st.get('inner') != inner:
+            da = _attrs(inner)
+            if da is None or da.depth != 32:
+                return False
+            if st.get('gc'):
+                x.XFreeGC(dpy, st['gc'])
+            st['d'], st['inner'], st['gc'], st['vis'] = d, inner, x.XCreateGC(dpy, inner, 0, None), da.visual
+            for win in set([d, inner]):
+                x.XSetWindowBackground(dpy, win, 0)  # transparent wherever X paints a background itself
+        img = x.XGetImage(dpy, pm, 0, 0, w, h, 0xFFFFFFFF, 2)  # ZPixmap
+        x.XFreePixmap(dpy, pm)
+        if not img:
+            return False
+        im = img.contents
+        try:
+            if im.bits_per_pixel != 32 or im.byte_order != (0 if sys.byteorder == 'little' else 1):
+                return False
+            raw = ctypes.string_at(im.data, im.bytes_per_line * h)
+            if im.bytes_per_line != w * 4:
+                raw = b''.join(raw[r * im.bytes_per_line:r * im.bytes_per_line + w * 4] for r in range(h))
+        finally:
+            x.XFree(im.data)
+            x.XFree(img)
+        out = ARGB_CACHE.get(raw)
+        if out is None:
+            px = array.array('I')
+            px.frombytes(raw)
+            key = int(KEY[1:], 16)
+            px = array.array('I', [0 if (v & 0xFFFFFF) == key else (v | 0xFF000000) for v in px])
+            out = ctypes.create_string_buffer(px.tobytes())
+            if len(ARGB_CACHE) > 200:
+                ARGB_CACHE.clear()
+            ARGB_CACHE[raw] = out
+        st['last'] = (out, w, h)
+        linux_put(st)
+        if X['shape'] is not None and st.get('marks') != marks:  # clicks go through the see-through part
+            n, arr = _shape_rects(marks)
+            X['shape'].XShapeCombineRectangles(dpy, d, 2, 0, 0, arr, n, 0, 0)  # ShapeInput, ShapeSet, Unsorted
+            st['marks'] = marks
+        x.XFlush(dpy)
+        return True
+
+    def linux_put(st):
+        """Put the last frame on the 32-bit window again (also after X lost it, on Expose)."""
+        if not st.get('last') or not st.get('gc'):
+            return
+        x, dpy = X['lib'], X['dpy']
+        out, w, h = st['last']
+        img = x.XCreateImage(dpy, st['vis'], 32, 2, 0, ctypes.cast(out, ctypes.c_void_p), w, h, 32, w * 4)
+        if img:
+            x.XPutImage(dpy, st['inner'], st['gc'], img, 0, 0, 0, 0, w, h)
+            img.contents.data = None  # Python owns the pixels
+            x.XFree(img)
+            x.XFlush(dpy)
+
+    def linux_unpresent(st):
+        x, dpy = X['lib'], X['dpy']
+        if st.get('gc'):
+            x.XFreeGC(dpy, st['gc'])
+        st.clear()
+
+
+class ShapeCanvas(tk.Canvas):
+    """Linux: a canvas that remembers what it draws (rectangles, ovals, lines, polygons), so its window can be cut to those
+    pixels with the X11 SHAPE extension. Text is not remembered: the crab's symbols are drawn in pixels on Linux (glyph),
+    and the hover card's text sits on its bubble."""
+
+    def __init__(self, *a, **kw):
+        tk.Canvas.__init__(self, *a, **kw)
+        self.marks = ()
+        self._marks = []
+
+    def delete(self, *args):
+        if args == ('all',):
+            self._marks = []
+            self.marks = ()
+        return tk.Canvas.delete(self, *args)
+
+    def _mark(self, kind, args, kw, outline_default):
+        c = args[0] if len(args) == 1 and isinstance(args[0], (list, tuple)) else args
+        self._marks.append((kind, tuple(float(v) for v in c), kw.get('outline', outline_default),
+                            float(kw.get('width', 1)), bool(kw.get('smooth'))))
+        self.marks = tuple(self._marks)
+
+    def create_rectangle(self, *args, **kw):
+        self._mark('rectangle', args, kw, 'black')
+        return tk.Canvas.create_rectangle(self, *args, **kw)
+
+    def create_oval(self, *args, **kw):
+        self._mark('oval', args, kw, 'black')
+        return tk.Canvas.create_oval(self, *args, **kw)
+
+    def create_line(self, *args, **kw):
+        self._mark('line', args, kw, 'black')
+        return tk.Canvas.create_line(self, *args, **kw)
+
+    def create_polygon(self, *args, **kw):
+        self._mark('polygon', args, kw, '')
+        return tk.Canvas.create_polygon(self, *args, **kw)
+
+
+# Pixel versions of the symbols the crab shows (Linux only: its window shape follows the drawn pixels exactly)
+GLYPHS = {
+    '?': ('.###.', '#...#', '....#', '...#.', '..#..', '.....', '..#..'),
+    '!': ('##', '##', '##', '##', '##', '..', '##'),
+    '♥': ('.##.##.', '#######', '#######', '.#####.', '..###..', '...#...'),
+    '✦': ('...#...', '...#...', '..###..', '#######', '..###..', '...#...', '...#...'),
+    'z': ('####', '..#.', '.#..', '####'),
+    'Z': ('#####', '...#.', '..#..', '.#...', '#####'),
+}
+
+
+def glyph(cv, x, y, ch, fill, font):
+    """A symbol (?, !, a heart, a sparkle, z's) centred on x, y. On Linux it is drawn in pixels, so the window's shape can
+    follow it; Windows and macOS write it with the font as before."""
+    rows = GLYPHS.get(ch) if LINUX else None
+    if rows is None:
+        return cv.create_text(x, y, text=ch, fill=fill, font=font)
+    px = max(1, int(font[1] * 0.95 / len(rows) + 0.5))
+    left, top = int(round(x - len(rows[0]) * px / 2.0)), int(round(y - len(rows) * px / 2.0))
+    for j, row in enumerate(rows):
+        i = 0
+        while i < len(row):
+            if row[i] != '#':
+                i += 1
+                continue
+            k = i
+            while k < len(row) and row[k] == '#':
+                k += 1
+            cv.create_rectangle(left + i * px, top + j * px, left + k * px, top + (j + 1) * px, fill=fill, outline='')
+            i = k
+
+
 TYPE_HOLD_S = 3.0   # typing counts this long after the last key press
 FLEE_R = 130        # pointer distance (at medium size) that sends the crab scuttling off
 TYPE_CACHE = {'t': -1.0, 'zone': (False, None, False)}
@@ -518,7 +1538,7 @@ PID_CACHE = {'t': 0.0, 'tree': {}, 'sid': {}}
 def app_pids(sid, now):
     """The processes a chat runs inside (Claude, its shell, the terminal or app around it), from the pid file the mod writes.
     A window owned by one of them is the chat's own window."""
-    if not MAC or not sid:
+    if not (MAC or LINUX) or not sid:
         return ()
     got = PID_CACHE['sid'].get(sid)
     if got and now - got[0] < 120:
@@ -528,8 +1548,11 @@ def app_pids(sid, now):
         with open(os.path.join(BASE, 'pid-' + ''.join(ch for ch in sid if ch.isalnum() or ch in '_-')), encoding='utf-8') as fh:
             pid = int(fh.read().strip())
         if now - PID_CACHE['t'] > 60:
-            rows = subprocess.run(['ps', '-axo', 'pid=,ppid='], capture_output=True, text=True, timeout=5).stdout.split()
-            PID_CACHE['tree'] = {int(a): int(b) for a, b in zip(rows[0::2], rows[1::2])}
+            if LINUX:
+                PID_CACHE['tree'] = proc_parents()
+            else:
+                rows = subprocess.run(['ps', '-axo', 'pid=,ppid='], capture_output=True, text=True, timeout=5).stdout.split()
+                PID_CACHE['tree'] = {int(a): int(b) for a, b in zip(rows[0::2], rows[1::2])}
             PID_CACHE['t'] = now
         while pid > 1 and pid not in out:
             out.add(pid)
@@ -540,16 +1563,29 @@ def app_pids(sid, now):
     return out
 
 
+def proc_parents():
+    """Linux: {pid: parent pid} for every process, from /proc."""
+    out = {}
+    for d in os.listdir('/proc'):
+        if d.isdigit():
+            try:
+                with open('/proc/%s/stat' % d, encoding='utf-8', errors='replace') as fh:
+                    out[int(d)] = int(fh.read().rsplit(')', 1)[1].split()[1])  # the name in brackets may hold spaces
+            except Exception:
+                pass
+    return out
+
+
 WIN_CACHE = {'t': 0.0, 'wins': [], 'tops': None, 'sides': None}
 
 
 def get_windows(now):
-    """App windows, front to back (macOS only for now). Asked at most three times a second, and only when a crab needs them."""
-    if not (MAC and WIN_EDGES):
+    """App windows, front to back (macOS and Linux). Asked at most three times a second, and only when a crab needs them."""
+    if not ((MAC or LINUX) and WIN_EDGES):
         return []
     if now - WIN_CACHE['t'] > 0.3 or now < WIN_CACHE['t']:
         try:
-            WIN_CACHE['wins'] = mac_windows()
+            WIN_CACHE['wins'] = mac_windows() if MAC else linux_windows()
         except Exception:
             WIN_CACHE['wins'] = []
         WIN_CACHE['t'], WIN_CACHE['tops'], WIN_CACHE['sides'] = now, None, None
@@ -607,6 +1643,11 @@ def work_area():
             return mac_screens()[0][0]
         except Exception:
             return 0, 0, 1280, 720
+    if LINUX:
+        try:
+            return linux_screens()[0][0]
+        except Exception:
+            return 0, 0, 1280, 720
     r = RECT()
     ok = ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0)  # SPI_GETWORKAREA
     if not ok or r.right <= r.left:
@@ -657,6 +1698,15 @@ def get_monitors():
             mac_all_spaces()  # Tk can drop the window level again; keep the crabs in front
         except Exception:
             pass
+    elif LINUX:
+        try:
+            found = [Mon(w, f, p) for w, f, p in linux_screens()]
+        except Exception:
+            found = []
+        try:
+            linux_keep_on_top()  # a window you click comes up over the crabs: put them back in front
+        except Exception:
+            pass
     else:
         u = ctypes.windll.user32
         PROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(RECT), ctypes.c_void_p)
@@ -690,7 +1740,7 @@ def get_monitors():
     found = same
     link_monitors(found)
     try:
-        (mac_apply_bars if MAC else apply_taskbars)(found)
+        (mac_apply_bars if MAC else linux_apply_bars if LINUX else apply_taskbars)(found)
     except Exception:
         pass
     return found
@@ -770,6 +1820,8 @@ def tool_window(win):
     if MAC:
         mac_all_spaces()
         return
+    if LINUX:
+        return  # an override-redirect window has no taskbar entry and never takes the keyboard focus on X11
     user32 = ctypes.windll.user32
     hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
     style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
@@ -845,15 +1897,29 @@ class Crab:
         self.scale = SCALE if main else max(1, SCALE - 1)  # helpers are one step smaller than the main crab
         self.fw, self.fh, self.ww, self.wh = dims(self.scale)
         self.w, self.h = self.fw, self.fh
-        self.win = tk.Toplevel(root)
+        # XWayland: Tk draws on a canvas in a hidden window, and the crab shows in a 32-bit window with real transparency
+        # (linux_present). Elsewhere on Linux the canvas's own window is cut to the crab (linux_shape).
+        self.argb = LINUX and XWAYLAND and X.get('comp') is not None
+        self.argb_st = {}
+        if self.argb:
+            self.win = tk.Toplevel(root, visual=('truecolor', 32), background='', cursor='hand2')
+            self.src = tk.Toplevel(root)
+            self.src.overrideredirect(True)
+            self.src.geometry('+%d+%d' % (-10000, -10000))
+        else:
+            self.win = tk.Toplevel(root)
+            self.src = self.win
         self.win.overrideredirect(True)
         self.win.attributes('-topmost', True)
-        self.win.configure(bg=KEY)
+        if not self.argb:
+            self.win.configure(bg=KEY)
         if MAC:
             self.win.attributes('-transparent', True)
-        else:
+        elif not LINUX:  # Linux has no see-through colour: the window is cut to the crab instead (linux_shape)
             self.win.attributes('-transparentcolor', KEY)
-        self.cv = tk.Canvas(self.win, width=self.w, height=self.h, bg=KEY, highlightthickness=0, bd=0, cursor='pointinghand' if MAC else 'hand2')
+        self.cv = (ShapeCanvas if LINUX else tk.Canvas)(self.src, width=self.w, height=self.h, bg=KEY, highlightthickness=0, bd=0,
+                                                         cursor='pointinghand' if MAC else 'hand2')
+        self.shaped = not LINUX  # Linux: the window waits off screen until its shape is set
         self.cv.pack()
         left, top, right, bottom = bounds
         self.x = float(random.randint(left, max(left, right - self.w)))
@@ -902,22 +1968,25 @@ class Crab:
         self.vanishing = False  # its chat closed: the outfit-change puff plays and the crab is gone with it
         self.appearing = False  # a new chat: the crab steps out of the same puff
         self.drag_off = (0, 0)
-        self.win.geometry('%dx%d+%d+%d' % (self.w, self.h, int(self.x), int(self.y)))
+        self.win.geometry('%dx%d+%d+%d' % ((self.w, self.h, int(self.x), int(self.y)) if self.shaped else (self.w, self.h, -10000, -10000)))
         self.win.update_idletasks()
         try:
             tool_window(self.win)
         except Exception:
             log('tool_window failed: ' + traceback.format_exc())
-        self.cv.bind('<ButtonPress-1>', self.on_press)
-        self.cv.bind('<B1-Motion>', self.on_motion)
-        self.cv.bind('<ButtonRelease-1>', self.on_release)
-        self.cv.bind('<Double-Button-1>', self.on_double)
-        self.cv.bind('<Button-3>', self.on_menu)
+        ev = self.win if self.argb else self.cv  # the window the pointer meets
+        ev.bind('<ButtonPress-1>', self.on_press)
+        ev.bind('<B1-Motion>', self.on_motion)
+        ev.bind('<ButtonRelease-1>', self.on_release)
+        ev.bind('<Double-Button-1>', self.on_double)
+        ev.bind('<Button-3>', self.on_menu)
         if MAC:  # on a Mac the right button is button 2, and Control-click is a right click too
-            self.cv.bind('<Button-2>', self.on_menu)
-            self.cv.bind('<Control-ButtonPress-1>', self.on_menu)
-        self.cv.bind('<Enter>', self.on_enter)
-        self.cv.bind('<Leave>', lambda ev: self.hide_tip())
+            ev.bind('<Button-2>', self.on_menu)
+            ev.bind('<Control-ButtonPress-1>', self.on_menu)
+        ev.bind('<Enter>', self.on_enter)
+        ev.bind('<Leave>', lambda e: self.hide_tip())
+        if self.argb:
+            self.win.bind('<Expose>', lambda e: linux_put(self.argb_st))
 
     # ---- geometry helpers ----
     def floor_y(self):
@@ -1083,7 +2152,7 @@ class Crab:
     def pointer_play(self, now):
         """Now and then it trots after the pointer for a few seconds, or scuttles off when the pointer comes close."""
         if now - self.ptr_t > 0.12:
-            self.ptr_t, self.ptr = now, self.win.winfo_pointerxy()
+            self.ptr_t, self.ptr = now, linux_pointer(self.win) if LINUX else self.win.winfo_pointerxy()
         px, py = self.ptr
         lo, hi = self.walk_range()
         if now < self.chase_until:
@@ -1124,7 +2193,7 @@ class Crab:
         so it does not keep walking back to bed."""
         typing, spot, exact = typing_spot(now)
         if now - self.ptr_t > 0.05:
-            self.ptr_t, self.ptr = now, self.win.winfo_pointerxy()
+            self.ptr_t, self.ptr = now, linux_pointer(self.win) if LINUX else self.win.winfo_pointerxy()
         cx, cy = self.x + self.w / 2, self.y + self.h / 2
         R = FLEE_R * self.scale / 3
         if typing and spot is not None:
@@ -1219,7 +2288,7 @@ class Crab:
             t.configure(bg=KEY)
             if MAC:
                 t.attributes('-transparent', True)
-            else:
+            elif not LINUX:
                 t.attributes('-transparentcolor', KEY)
             # a speech bubble: a rounded box with a tail that points at the crab
             import tkinter.font as tkfont
@@ -1238,7 +2307,7 @@ class Crab:
             below = y < tp  # no room above: hang the bubble under the crab, tail on top
             if below:
                 y = int(self.y + self.h + 2)
-            cv = tk.Canvas(t, width=tw, height=th, bg=KEY, highlightthickness=0, bd=0)
+            cv = (ShapeCanvas if LINUX else tk.Canvas)(t, width=tw, height=th, bg=KEY, highlightthickness=0, bd=0)
             cv.pack()
             ink, paper = '#2b2b2f', '#f4f3ee'
             y0 = tail + 1 if below else 1
@@ -1259,6 +2328,10 @@ class Crab:
             if MAC:
                 t.update_idletasks()
                 mac_all_spaces()
+            elif LINUX:
+                t.geometry('+%d+%d' % (-10000, -10000))  # off screen until it is cut to the bubble
+                t.update_idletasks()
+                linux_show_shaped(t, cv, x, y)
             else:
                 hwnd = ctypes.windll.user32.GetParent(t.winfo_id()) or t.winfo_id()
                 st_ = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
@@ -1304,6 +2377,8 @@ class Crab:
                 pass
             self.tip_after = None
         if self.tip is not None:
+            if LINUX:
+                linux_unshape(self.tip)
             try:
                 self.tip.destroy()
             except Exception:
@@ -1312,8 +2387,15 @@ class Crab:
 
     def destroy(self):
         self.hide_tip()
+        if LINUX:
+            linux_unshape(self.win)
+            if self.argb:
+                linux_unshape(self.src)
+                linux_unpresent(self.argb_st)
         try:
             self.win.destroy()
+            if self.src is not self.win:
+                self.src.destroy()
         except Exception:
             pass
 
@@ -1423,7 +2505,7 @@ class Crab:
             cm.add_command(label=('Never' if v == 0 else '%d minutes' % v if v > 1 else '1 minute') + (' (now)' if abs(v * 60 - PARTY_S) < 0.5 else ''),
                            command=lambda v=v: APP['pref']('party_minutes', v))
         xm.add_cascade(label='Confetti after a turn of', menu=cm)
-        if MAC:  # window climbing is macOS only for now
+        if MAC or LINUX:  # window climbing: macOS and Linux (X11) for now
             xm.add_command(label=('✓ ' if WIN_EDGES else '    ') + 'Climb app windows', command=lambda: APP['pref']('window_edges', not WIN_EDGES))
         xm.add_command(label=('✓ ' if POINTER_PLAY else '    ') + 'Play with the pointer', command=lambda: APP['pref']('pointer_play', not POINTER_PLAY))
         um = tk.Menu(xm, tearoff=0)
@@ -1442,8 +2524,41 @@ class Crab:
         try:
             m.tk_popup(ev.x_root, ev.y_root)
         finally:
-            m.grab_release()
-            self.menu_open = False
+            if LINUX:  # X11 posts the menu and returns at once; it needs its grab to close on a click elsewhere
+                m.bind('<Unmap>', lambda e: setattr(self, 'menu_open', False))
+                self.linux_menu_watch(m)
+            else:
+                m.grab_release()
+                self.menu_open = False
+
+    def linux_menu_watch(self, m, grace=1.2):
+        """Linux: under XWayland a click on a native Wayland window (the desktop, most KDE and GNOME apps) never reaches X,
+        so the menu's grab can't see it and the menu would stay up. X still reports the pointer leaving, so close the menu
+        once the pointer has been off it and its submenus for a moment. On plain X11 the grab still closes it on a click."""
+        menus = []
+
+        def walk(w):
+            if w.winfo_class() == 'Menu':
+                menus.append(w)
+            for c in w.winfo_children():
+                walk(c)
+        walk(m)
+        inside, st = set(), {'left': time.time() + 0.5}  # a little extra at first, to move onto the menu
+        for w in menus:
+            w.bind('<Enter>', lambda e, w=w: inside.add(w), add='+')
+            w.bind('<Leave>', lambda e, w=w: (inside.discard(w), st.update(left=time.time())), add='+')
+
+        def check():
+            try:
+                if not m.winfo_exists() or not m.winfo_ismapped():
+                    return
+                if not inside and time.time() - st['left'] > grace:
+                    m.tk.call('tk::MenuUnpost', m)  # also takes down submenus and releases the grab
+                    return
+            except tk.TclError:
+                return
+            m.after(200, check)
+        m.after(200, check)
 
     def shake(self, now):
         self.shake_until = now + 1.3
@@ -1843,7 +2958,7 @@ class Crab:
 
     def draw(self, now, walking, working, hearts, mood, calling, shaking):
         ix, iy = int(self.x) + self.ox, int(self.y) + self.oy
-        if (ix, iy) != self.pos_shown:  # moving the window is cheap; redrawing the crab only when its pose changes
+        if (ix, iy) != self.pos_shown and self.shaped:  # moving the window is cheap; redrawing the crab only when its pose changes
             self.pos_shown = (ix, iy)
             self.win.geometry('+%d+%d' % (ix, iy))
         main = self.main
@@ -2014,13 +3129,13 @@ class Crab:
             x0, y0 = pt(-14, 8)
             if self.tool == 'AskUserQuestion':  # Claude asked a question: it holds up a question card
                 cv.create_rectangle(x0 - 9, y0 - 11, x0 + 9, y0 + 11, fill='#f4f3ee', outline='#e8a317', width=2)
-            cv.create_text(x0, y0, text='?', fill='#e8a317', font=(UI_FONT, 14, 'bold'))
+            glyph(cv, x0, y0, '?', '#e8a317', (UI_FONT, 14, 'bold'))
         elif shaking:  # a turn failed
             x0, y0 = pt(0, 10)
-            cv.create_text(x0, y0, text='!', fill='#e5484d', font=(UI_FONT, 16, 'bold'))
+            glyph(cv, x0, y0, '!', '#e5484d', (UI_FONT, 16, 'bold'))
         elif pose == 'greet':  # two crabs meet
             x0, y0 = pt(0, 10)
-            cv.create_text(x0, y0, text='♥', fill='#ff6f8d', font=(SYM_FONT, 12, 'bold'))
+            glyph(cv, x0, y0, '♥', '#ff6f8d', (SYM_FONT, 12, 'bold'))
         elif pose == 'break':  # a long stretch of work: time for a coffee break
             x0, y0 = pt(0, 12)
             cv.create_rectangle(x0 - 8, y0 - 4, x0 + 6, y0 + 8, fill='#f4f3ee', outline='')  # a little coffee cup
@@ -2040,23 +3155,51 @@ class Crab:
         elif pose == 'joy':  # the usage limit reset
             for i, off in enumerate((-14, 0, 14)):
                 x0, y0 = pt(off, 6 + ((now * 18 + i * 7) % 18))
-                cv.create_text(x0, y0, text='✦', fill='#ffd45e', font=(SYM_FONT, 11, 'bold'))
+                glyph(cv, x0, y0, '✦', '#ffd45e', (SYM_FONT, 11, 'bold'))
         elif main and (hearts or petting) and self.surf == 'floor':
             for i, off in enumerate((-16, 0, 16)):
                 up = 4 + ((now * 14 + i * 9) % 26)
                 x0, y0 = pt(off, up)
-                cv.create_text(x0, y0, text='♥', fill='#ff6f8d', font=(SYM_FONT, 11, 'bold'))
+                glyph(cv, x0, y0, '♥', '#ff6f8d', (SYM_FONT, 11, 'bold'))
         elif main and self.asleep:
             t = 2 if self.deep else int(now * 1.5) % 3
             for i in range(3):
                 if i <= t:
                     x0, y0 = pt(14 + i * 7, 2 + i * 8)
-                    cv.create_text(x0, y0, text='z' if i == 0 else 'Z', fill='#8aa0d0', font=(UI_FONT, 8 + i * 3, 'bold'))
+                    glyph(cv, x0, y0, 'z' if i == 0 else 'Z', '#8aa0d0', (UI_FONT, 8 + i * 3, 'bold'))
         elif main and working and self.mode != 'drag' and mood != 'dead':
             on = int(now * 3) % 3
             dots = [pt((i - 1) * 8, 10) for i in range(3)]  # just the three dots, no bubble, on every surface
             for i, (x0, y0) in enumerate(dots):
-                cv.create_oval(x0 - 2, y0 - 2, x0 + 2, y0 + 2, fill='#5b6f95' if i == on else '#b8c4dc', outline='')
+                if LINUX:  # a square dot: X draws a tiny oval too unevenly for the window shape to follow
+                    xi, yi = int(round(x0)), int(round(y0))
+                    cv.create_rectangle(xi - 1, yi - 1, xi + 2, yi + 2, fill='#5b6f95' if i == on else '#b8c4dc', outline='')
+                else:
+                    cv.create_oval(x0 - 2, y0 - 2, x0 + 2, y0 + 2, fill='#5b6f95' if i == on else '#b8c4dc', outline='')
+        if LINUX:
+            self.linux_reshape()
+
+    def tk_flush(self):
+        """Linux: have Tk draw the canvas now and wait until the X server has it (a round trip sends everything queued)."""
+        self.win.update_idletasks()
+        self.win.winfo_pointerxy()
+
+    def linux_reshape(self):
+        """Linux: cut the window down to what was just drawn. Until the X server has the window, draw again next frame;
+        a new window comes on screen only once it has its shape, so it never flashes up as a pink box."""
+        if self.argb:
+            self.tk_flush()
+            ok = linux_present(self.argb_st, self.src, self.win, self.w, self.h, self.cv.marks)
+            if ok:
+                d = self.argb_st.get('d')
+                SHAPED[int(self.win.winfo_id())] = (d, self.cv.marks, (d,))  # so linux_keep_on_top knows the window
+        else:
+            ok = linux_shape(self.win, self.cv.marks, self.tk_flush)
+        if not ok:
+            self.shown = None
+        elif not self.shaped:
+            self.shaped, self.pos_shown = True, (int(self.x) + self.ox, int(self.y) + self.oy)
+            self.win.geometry('+%d+%d' % self.pos_shown)
 
 
 IDLE_GONE_S = 60           # an idle chat's crab goes away after this long (the newest chat always keeps one)
@@ -2161,6 +3304,10 @@ EMPTY = {'sid': '', 'project': '', 'busy': False, 'agents': {}, 'done': 0, 'err'
 def main():
     if alive_age() < 6:
         return  # already running
+    if LINUX and not linux_open():
+        return  # no X server (pure Wayland, or a session without a desktop): the reason is in pet.log
+    if LINUX and XWAYLAND:
+        linux_bridge_start()
     try:
         os.remove(QUIT)
     except Exception:

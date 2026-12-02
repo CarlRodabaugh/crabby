@@ -74,7 +74,7 @@ async function startPet($: EngineInterface): Promise<boolean> {
     .catch(() => Promise.resolve(1e9))
   if (age < 6000) return false
   if (await $.env.get('USERPROFILE')) await $.process.run(['wscript.exe', dir.split('/').join(BS) + BS + 'start.vbs'], { timeoutMs: 15000 })
-  else await $.process.run(['/bin/sh', `${dir}/start.sh`], { timeoutMs: 15000 }) // macOS
+  else await $.process.run(['/bin/sh', `${dir}/start.sh`], { timeoutMs: 15000 }) // macOS and Linux (start.sh detaches it)
   return true
 }
 
@@ -101,7 +101,7 @@ export const register: Register = (on, options) => {
       void writePet($)
     })
     await writePet($)
-    // macOS: note which process this chat runs in, so its crab can find the chat's own window.
+    // macOS and Linux: note which process this chat runs in, so its crab can find the chat's own window.
     if (!(await $.env.get('USERPROFILE'))) {
       try {
         const file = `${await petDir($)}/pid-${sid.replace(/[^A-Za-z0-9_-]/g, '')}`
@@ -141,7 +141,7 @@ export const register: Register = (on, options) => {
     try {
       await startPet($)
     } catch {
-      return { text: 'Could not start the crab pet. You can run start.vbs (Windows) or start.sh (macOS) in the crabby folder inside your .claude folder.' }
+      return { text: 'Could not start the crab pet. You can run start.vbs (Windows) or start.sh (macOS, Linux) in the crabby folder inside your .claude folder.' }
     }
     return { text: 'Crab pet started. Right-click it for a menu. Run /pet again to stop it.' }
   })
